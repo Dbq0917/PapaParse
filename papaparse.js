@@ -101,6 +101,7 @@ License: MIT
 	function CsvToJson(_input, _config)
 	{
 		_config = _config || {};
+		var _inputHadBom = false;
 		var dynamicTyping = _config.dynamicTyping || false;
 		if (isFunction(dynamicTyping)) {
 			_config.dynamicTypingFunction = dynamicTyping;
@@ -155,7 +156,10 @@ License: MIT
 		}
 		else if (typeof _input === 'string')
 		{
+			_inputHadBom = _input.charCodeAt(0) === 0xFEFF;
 			_input = stripBom(_input);
+			if (_inputHadBom && _config.preserveRaw)
+				_config.bomStripped = true;	// remember so unparse can restore it
 			if (_config.download)
 				streamer = new NetworkStreamer(_config);
 			else
@@ -175,6 +179,33 @@ License: MIT
 
 
 
+
+	// Key used to stash raw (pre-typing) row data on each parsed row when the
+	// preserveRaw option is enabled. A symbol keeps it invisible to
+	// JSON.stringify, Object.keys(), for...in loops and most table widgets,
+	// while still travelling with the row object through sorts and filters.
+	var ROW_RAW = typeof Symbol === 'function' ? Symbol('papaparse.rowRaw') : '__papaparseRowRaw__';
+
+	function getRowRaw(row)
+	{
+		return row !== null && typeof row === 'object' ? row[ROW_RAW] : undefined;
+	}
+
+	// Finds the shared raw context of the first row that carries one, so that
+	// Papa.unparse(rows) works even without the full parse results object.
+	function firstRowContext(input)
+	{
+		var rows = Array.isArray(input)
+			? input
+			: (input && Array.isArray(input.data) ? input.data : null);
+		if (rows && rows.length)
+		{
+			var raw = getRowRaw(rows[0]);
+			if (raw)
+				return raw.c;
+		}
+		return null;
+	}
 
 	function JsonToCsv(_input, _config)
 	{
@@ -207,7 +238,29 @@ License: MIT
 		/** whether to prevent outputting cells that can be parsed as formulae by spreadsheet software (Excel and LibreOffice) */
 		var _escapeFormulae = false;
 
+		/** raw round-trip info produced by Papa.parse() with preserveRaw: true */
+		var _raw = null;
+
 		unpackConfig();
+
+		if (_input !== null && typeof _input === 'object' && !Array.isArray(_input) && _input.raw)
+			_raw = _input.raw;
+
+		// Adopt the original file's delimiter, newline and quoting unless the
+		// caller explicitly overrides them, so untouched bytes stay untouched.
+		var _rawCtx = (_raw && _raw.c) || firstRowContext(_input);
+		if (_rawCtx)
+		{
+			if (!(_config && typeof _config.delimiter === 'string'))
+				_delimiter = _rawCtx.d;
+			if (!(_config && typeof _config.newline === 'string'))
+				_newline = _rawCtx.n;
+			if (!(_config && (typeof _config.quoteChar === 'string' || _config.escapeChar !== undefined)))
+			{
+				_quoteChar = _rawCtx.q;
+				_escapedQuote = _rawCtx.x + _rawCtx.q;
+			}
+		}
 
 		var quoteCharRegex = new RegExp(escapeRegExp(_quoteChar), 'g');
 
@@ -310,25 +363,41 @@ License: MIT
 			if (typeof data === 'string')
 				data = JSON.parse(data);
 
+			if (_raw && _raw.b)
+				csv += Papa.BYTE_ORDER_MARK;
+
 			var hasHeader = Array.isArray(fields) && fields.length > 0;
 			var dataKeyedByField = !(Array.isArray(data[0]));
+			// If the columns themselves were renamed, reordered or extended,
+			// raw rows keyed by the old fields can no longer be emitted as-is
+			var fieldsChanged = !!(_raw && _raw.f) && !fieldsUnchanged(fields);
 
 			// If there a header row, write it first
 			if (hasHeader && _writeHeader)
 			{
-				for (var i = 0; i < fields.length; i++)
+				if (_raw && _raw.h && fieldsUnchanged(fields))
 				{
-					if (i > 0)
-						csv += _delimiter;
-					csv += safe(fields[i], i);
+					// Header line is byte-identical to the parsed input
+					csv += _raw.h.t;
+					csv += data.length > 0 ? (_raw.h.e || _newline) : _raw.h.e;
 				}
-				if (data.length > 0)
-					csv += _newline;
+				else
+				{
+					for (var i = 0; i < fields.length; i++)
+					{
+						if (i > 0)
+							csv += _delimiter;
+						csv += safe(fields[i], i);
+					}
+					if (data.length > 0)
+						csv += _newline;
+				}
 			}
 
 			// Then write out the data
 			for (var row = 0; row < data.length; row++)
 			{
+				var rowRaw = getRowRaw(data[row]);
 				var maxCol = hasHeader ? fields.length : data[row].length;
 
 				var emptyLine = false;
@@ -347,20 +416,170 @@ License: MIT
 				}
 				if (!emptyLine)
 				{
-					for (var col = 0; col < maxCol; col++)
+					var isLastRow = row === data.length - 1;
+					// Rows carry their original line terminator; rows added by
+					// the caller fall back to the configured newline
+					var rowTerm = rowRaw ? rowRaw.e : '';
+					if (rowRaw && !rowEdited(data[row], rowRaw, fieldsChanged))
 					{
-						if (col > 0 && !nullLine)
-							csv += _delimiter;
-						var colIdx = hasHeader && dataKeyedByField ? fields[col] : col;
-						csv += safe(data[row][colIdx], col);
+						// Untouched row: emit the exact original bytes
+						csv += rowRaw.t;
 					}
-					if (row < data.length - 1 && (!skipEmptyLines || (maxCol > 0 && !nullLine)))
+					else if (rowRaw)
 					{
-						csv += _newline;
+						// Edited row: keep unedited cells byte-identical and
+						// serialize only the cells that actually changed
+						csv += serializeEditedRow(data[row], rowRaw, maxCol, hasHeader && dataKeyedByField ? fields : null);
+					}
+					else
+					{
+						for (var col = 0; col < maxCol; col++)
+						{
+							if (col > 0 && !nullLine)
+								csv += _delimiter;
+							var colIdx = hasHeader && dataKeyedByField ? fields[col] : col;
+							csv += safe(data[row][colIdx], col);
+						}
+					}
+					if (!isLastRow && (!skipEmptyLines || (maxCol > 0 && !nullLine)))
+					{
+						csv += rowTerm || _newline;
+					}
+					else if (isLastRow)
+					{
+						csv += rowTerm;
 					}
 				}
 			}
 			return csv;
+		}
+
+		/** True when the fields to write match the fields seen at parse time */
+		function fieldsUnchanged(fields)
+		{
+			var snapshot = _raw && _raw.f;
+			if (!snapshot || snapshot.length !== fields.length)
+				return false;
+			for (var i = 0; i < snapshot.length; i++)
+				if (snapshot[i] !== fields[i])
+					return false;
+			return true;
+		}
+
+		/** True when any cell of the row differs from its parsed value */
+		function rowEdited(row, raw, fieldsChanged)
+		{
+			var snapshot = raw.v;
+			if (!snapshot || fieldsChanged)
+				return true;
+			if (Array.isArray(row))
+			{
+				if (row.length !== snapshot.length)
+					return true;
+				for (var j = 0; j < row.length; j++)
+					if (row[j] !== snapshot[j])
+						return true;
+				return false;
+			}
+			var fields = _raw && _raw.f;
+			if (!fields || snapshot.length > fields.length)
+				return true;
+			for (var k = 0; k < fields.length; k++)
+			{
+				var original = k < snapshot.length ? snapshot[k] : undefined;
+				if (row[fields[k]] !== original)
+					return true;
+			}
+			// Keys added or removed afterwards also count as an edit
+			return Object.keys(row).length !== Math.min(snapshot.length, fields.length);
+		}
+
+		/**
+		 * Serializes a row that carries raw data but has at least one edited
+		 * cell. Unedited cells keep their exact original text (including
+		 * quoting); edited cells go through the normal CSV serializer.
+		 */
+		function serializeEditedRow(row, raw, maxCol, fields)
+		{
+			var rawFields = splitRawRow(raw.t, raw.c);
+			var snapshot = raw.v || [];
+			var parseFields = fields && _raw && _raw.f ? _raw.f : null;
+			var out = '';
+			for (var col = 0; col < maxCol; col++)
+			{
+				if (col > 0)
+					out += raw.c.d;
+				var value, keepRaw;
+				if (parseFields)
+				{
+					// A raw field only aligns with this column if the column
+					// itself was not renamed, moved or added after parsing
+					var key = col < fields.length ? fields[col] : null;
+					value = key === null ? undefined : row[key];
+					keepRaw = col < parseFields.length && parseFields[col] === key;
+				}
+				else
+				{
+					value = row[col];
+					keepRaw = true;
+				}
+				if (keepRaw && col < snapshot.length && col < rawFields.length && value === snapshot[col])
+					out += rawFields[col];
+				else
+					out += safe(value, col);
+			}
+			return out;
+		}
+
+		/**
+		 * Splits a raw row into its raw field texts (quotes and escapes kept
+		 * intact) using the delimiter and quoting of the original file.
+		 */
+		function splitRawRow(text, ctx)
+		{
+			var fields = [];
+			var delim = ctx.d, quote = ctx.q, esc = ctx.x;
+			var delimLen = delim.length;
+			var start = 0, i = 0, len = text.length;
+			while (i < len)
+			{
+				var ch = text[i];
+				if (ch === quote && i === start)
+				{
+					// Quoted field: skip to the closing quote
+					i++;
+					while (i < len)
+					{
+						if (text[i] === quote)
+						{
+							if (esc === quote && text[i + 1] === quote)
+							{
+								i += 2;
+								continue;
+							}
+							if (esc !== quote && text[i - 1] === esc)
+							{
+								i++;
+								continue;
+							}
+							i++;
+							break;
+						}
+						i++;
+					}
+					continue;
+				}
+				if (delimLen === 1 ? ch === delim : text.substr(i, delimLen) === delim)
+				{
+					fields.push(text.substring(start, i));
+					i += delimLen;
+					start = i;
+					continue;
+				}
+				i++;
+			}
+			fields.push(text.substring(start));
+			return fields;
 		}
 
 		/** Encloses a value around quotes if needed (makes a value safe for CSV insertion) */
@@ -501,6 +720,8 @@ License: MIT
 				this._completeResults.data = this._completeResults.data.concat(results.data);
 				this._completeResults.errors = this._completeResults.errors.concat(results.errors);
 				this._completeResults.meta = results.meta;
+				if (results.raw)
+					this._completeResults.raw = results.raw;
 			}
 
 			if (!this._completed && finishedIncludingPreview && isFunction(this._config.complete) && (!results || !results.meta.aborted)) {
@@ -981,6 +1202,9 @@ License: MIT
 		var _aborted = false;	// Whether the parser has aborted or not
 		var _delimiterError;	// Temporary state between delimiter detection and processing results
 		var _fields = [];		// Fields are from the header row of the input, if there is one
+		var _preserveRaw = _config.preserveRaw === true;
+		var _rawHeader = null;	// Raw text of the header row, if there is one
+		var _rawContext = null;	// Shared delimiter/quote/newline info for raw rows
 		var _results = {		// The last results returned from the parser
 			data: [],
 			errors: [],
@@ -1055,6 +1279,16 @@ License: MIT
 			_parser = new Parser(parserConfig);
 			_results = _parser.parse(_input, baseIndex, ignoreLastRow);
 			processResults();
+			if (_preserveRaw && _results)
+			{
+				_results.raw = {
+					h: _rawHeader,
+					f: _fields.length ? _fields.slice() : null,
+					c: rawContext(),
+					b: _config.bomStripped === true
+				};
+				delete _results.rawRows;
+			}
 			return _paused ? { meta: { paused: true } } : (_results || { meta: { paused: false } });
 		};
 
@@ -1150,15 +1384,64 @@ License: MIT
 
 			if (_config.skipEmptyLines)
 			{
-				_results.data = _results.data.filter(function(d) {
-					return !testEmptyLine(d);
-				});
+				if (_preserveRaw && _results.rawRows)
+				{
+					// Keep raw rows aligned with their parsed rows while filtering
+					var filteredData = [], filteredRaw = [];
+					for (var i = 0; i < _results.data.length; i++)
+					{
+						if (!testEmptyLine(_results.data[i]))
+						{
+							filteredData.push(_results.data[i]);
+							filteredRaw.push(_results.rawRows[i]);
+						}
+					}
+					_results.data = filteredData;
+					_results.rawRows = filteredRaw;
+				}
+				else
+				{
+					_results.data = _results.data.filter(function(d) {
+						return !testEmptyLine(d);
+					});
+				}
 			}
 
 			if (needsHeaderRow())
 				fillHeaderFields();
 
 			return applyHeaderAndDynamicTypingAndTransformation();
+		}
+
+		function rawContext()
+		{
+			if (!_rawContext)
+			{
+				var quoteChar = _config.quoteChar || '"';
+				_rawContext = {
+					d: _config.delimiter,
+					q: quoteChar,
+					x: _config.escapeChar || quoteChar,
+					n: _config.newline || '\n'
+				};
+			}
+			return _rawContext;
+		}
+
+		// Attaches the raw text and a snapshot of the parsed values to a final
+		// result row, so unparse can reproduce the original bytes and detect
+		// which cells were edited afterwards.
+		function attachRowRaw(row, rawRows, i, snapshot)
+		{
+			if (!_preserveRaw || !rawRows || i >= rawRows.length)
+				return;
+			var raw = rawRows[i];
+			row[ROW_RAW] = {
+				t: raw.t,
+				e: raw.e,
+				v: snapshot,
+				c: rawContext()
+			};
 		}
 
 		function needsHeaderRow()
@@ -1182,10 +1465,16 @@ License: MIT
 					_results.data[i].forEach(addHeader);
 
 				_results.data.splice(0, 1);
+				if (_preserveRaw && _results.rawRows)
+					_rawHeader = _results.rawRows.splice(0, 1)[0] || null;
 			}
 			// if _results.data[0] is not an array, we are in a step where _results.data is the row.
 			else
+			{
 				_results.data.forEach(addHeader);
+				if (_preserveRaw && _results.rawRows)
+					_rawHeader = _results.rawRows[0] || null;
+			}
 		}
 
 		function shouldApplyDynamicTyping(field) {
@@ -1217,11 +1506,25 @@ License: MIT
 		function applyHeaderAndDynamicTypingAndTransformation()
 		{
 			if (!_results || (!_config.header && !_config.dynamicTyping && !_config.transform))
+			{
+				if (_preserveRaw && _results && _results.rawRows)
+				{
+					// Rows are final as-is; snapshot them for edit detection
+					if (Array.isArray(_results.data[0]) || _results.data.length === 0)
+					{
+						for (var r = 0; r < _results.data.length; r++)
+							attachRowRaw(_results.data[r], _results.rawRows, r, _results.data[r].slice());
+					}
+					else if (_results.data.length)
+						attachRowRaw(_results.data, _results.rawRows, 0, _results.data.slice());
+				}
 				return _results;
+			}
 
 			function processRow(rowSource, i)
 			{
 				var row = _config.header ? {} : [];
+				var snapshot = _preserveRaw ? [] : null;
 
 				var j;
 				for (j = 0; j < rowSource.length; j++)
@@ -1236,6 +1539,9 @@ License: MIT
 						value = _config.transform(value,field);
 
 					value = parseDynamic(field, value);
+
+					if (snapshot)
+						snapshot.push(value);
 
 					if (field === '__parsed_extra')
 					{
@@ -1254,6 +1560,9 @@ License: MIT
 					else if (j < _fields.length)
 						addError('FieldMismatch', 'TooFewFields', 'Too few fields: expected ' + _fields.length + ' fields but parsed ' + j, _rowCounter + i);
 				}
+
+				if (snapshot)
+					attachRowRaw(row, _results.rawRows, i, snapshot);
 
 				return row;
 			}
@@ -1363,6 +1672,7 @@ License: MIT
 		var step = config.step;
 		var preview = config.preview;
 		var fastMode = config.fastMode;
+		var preserveRaw = config.preserveRaw === true;
 		var quoteChar;
 		var renamedHeaders = null;
 		var headerParsed = false;
@@ -1417,6 +1727,8 @@ License: MIT
 			// Establish starting state
 			cursor = 0;
 			var data = [], errors = [], row = [], lastCursor = 0;
+			var rawRows = preserveRaw ? [] : null;	// raw text of each row, parallel to data
+			var rowStart = 0;						// cursor where the current row's raw text starts
 
 			if (!input)
 				return returnable();
@@ -1424,30 +1736,44 @@ License: MIT
 			if (fastMode || (fastMode !== false && input.indexOf(quoteChar) === -1))
 			{
 				var rows = input.split(newline);
+				var rawPrefix = '';	// comment lines skipped before the current row
 				for (var i = 0; i < rows.length; i++)
 				{
 					row = rows[i];
 					cursor += row.length;
 
+					var rowTerm = '';
 					if (i !== rows.length - 1)
+					{
 						cursor += newline.length;
+						rowTerm = newline;
+					}
 					else if (ignoreLastRow)
 						return returnable();
 					if (comments && row.substring(0, commentsLen) === comments)
+					{
+						if (preserveRaw)
+							rawPrefix += row + rowTerm;
 						continue;
+					}
 					if (stepIsFunction)
 					{
 						data = [];
-						pushRow(row.split(delim));
+						if (preserveRaw)
+							rawRows = [];
+						pushRow(row.split(delim), rawPrefix + row, rowTerm);
 						doStep();
 						if (aborted)
 							return returnable();
 					}
 					else
-						pushRow(row.split(delim));
+						pushRow(row.split(delim), rawPrefix + row, rowTerm);
+					rawPrefix = '';
 					if (preview && i >= preview)
 					{
 						data = data.slice(0, preview);
+						if (preserveRaw)
+							rawRows = rawRows.slice(0, preview);
 						return returnable(true);
 					}
 				}
@@ -1631,9 +1957,11 @@ License: MIT
 			return finish();
 
 
-			function pushRow(row)
+			function pushRow(row, rawText, rawTerm)
 			{
 				data.push(row);
+				if (preserveRaw)
+					rawRows.push({ t: rawText, e: rawTerm });
 				lastCursor = cursor;
 			}
 
@@ -1664,7 +1992,7 @@ License: MIT
 					value = input.substring(cursor);
 				row.push(value);
 				cursor = inputLen;	// important in case parsing is paused
-				pushRow(row);
+				pushRow(row, preserveRaw ? input.substring(rowStart, inputLen) : null, '');
 				if (stepIsFunction)
 					doStep();
 				return returnable();
@@ -1678,8 +2006,15 @@ License: MIT
 			 */
 			function saveRow(newCursor)
 			{
+				var rawText, rawTerm;
+				if (preserveRaw)
+				{
+					rawText = input.substring(rowStart, newCursor - newlineLen);
+					rawTerm = newline;
+				}
 				cursor = newCursor;
-				pushRow(row);
+				pushRow(row, rawText, rawTerm);
+				rowStart = newCursor;
 				row = [];
 				nextNewline = input.indexOf(newline, cursor);
 			}
@@ -1729,7 +2064,7 @@ License: MIT
 					}
 					headerParsed = true;
 				}
-				return {
+				var result = {
 					data: data,
 					errors: errors,
 					meta: {
@@ -1741,6 +2076,9 @@ License: MIT
 						renamedHeaders: renamedHeaders
 					}
 				};
+				if (preserveRaw)
+					result.rawRows = rawRows;
+				return result;
 			}
 
 			/** Executes the user's step function and resets data & errors. */
@@ -1749,6 +2087,8 @@ License: MIT
 				step(returnable());
 				data = [];
 				errors = [];
+				if (preserveRaw)
+					rawRows = [];
 			}
 		};
 

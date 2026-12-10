@@ -2283,6 +2283,121 @@ describe('Unparse Tests', function() {
 });
 
 
+describe('Round-trip Tests (preserveRaw)', function() {
+	function roundTrip(input, config) {
+		var results = Papa.parse(input, config);
+		return Papa.unparse(results);
+	}
+
+	it('Untouched parse output is byte-identical to the input (LF)', function() {
+		var input = 'a,b,c\n1,2,3\n4,5,6\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('Untouched parse output is byte-identical to the input (CRLF)', function() {
+		var input = 'a,b,c\r\n1,2,3\r\n4,5,6\r\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('No trailing newline is added when the input has none', function() {
+		var input = 'a,b,c\n1,2,3';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('Dynamic typing does not corrupt the original text of values', function() {
+		var input = 'code,price,spare\r\n00001,2.50,1e5\r\n9007199254740991,9007199254740992,3.00\r\n';
+		var results = Papa.parse(input, { preserveRaw: true, dynamicTyping: true, header: true });
+		// values are still typed for the consumer...
+		assert.strictEqual(results.data[0].code, 1);
+		assert.strictEqual(results.data[0].price, 2.5);
+		assert.strictEqual(results.data[0].spare, 100000);
+		assert.strictEqual(results.data[1].code, 9007199254740991);
+		assert.strictEqual(results.data[1].price, '9007199254740992');
+		// ...but the bytes survive the round-trip
+		assert.strictEqual(Papa.unparse(results), input);
+	});
+
+	it('Quoted fields with embedded line breaks survive the round-trip', function() {
+		var input = 'a,b\r\n"x\r\ny","q""w"\r\n1,2\r\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('Unnecessarily quoted fields keep their quotes', function() {
+		var input = '"a","b"\n"1","2"\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('Empty lines are preserved', function() {
+		var input = 'a,b\n\n1,2\n\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('A stripped BOM is restored on unparse', function() {
+		var input = '﻿a,b\n1,2\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('Non-comma delimiters are reused on unparse', function() {
+		var input = 'a;b\n1;2\n';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('CR-only line endings survive the round-trip', function() {
+		var input = 'a,b\r1,2\r';
+		assert.strictEqual(roundTrip(input, { preserveRaw: true }), input);
+	});
+
+	it('Works across chunk boundaries', function() {
+		var input = 'h1,h2\r\n';
+		for (var i = 0; i < 100; i++)
+			input += '0000' + i + ',2.50\r\n';
+		var results = Papa.parse(input, { preserveRaw: true, header: true, chunkSize: 64 });
+		assert.strictEqual(Papa.unparse(results), input);
+	});
+
+	it('Editing a cell only re-serializes that cell', function() {
+		var input = 'code,price\r\n00001,2.50\r\n';
+		var results = Papa.parse(input, { preserveRaw: true, dynamicTyping: true, header: true });
+		results.data[0].price = 3.75;
+		assert.strictEqual(Papa.unparse(results), 'code,price\r\n00001,3.75\r\n');
+	});
+
+	it('Editing a cell in a quoted row keeps the other fields raw', function() {
+		var input = 'a,b,c\n"x\ny,z",2.50,keep\n';
+		var results = Papa.parse(input, { preserveRaw: true, dynamicTyping: true });
+		results.data[1][1] = 7;
+		assert.strictEqual(Papa.unparse(results), 'a,b,c\n"x\ny,z",7,keep\n');
+	});
+
+	it('Rows keep their raw text when reordered', function() {
+		var input = 'c,3\na,1\nb,2\n';
+		var results = Papa.parse(input, { preserveRaw: true });
+		var rows = results.data.slice(0, 3);
+		rows.sort(function(x, y) { return x[0] < y[0] ? -1 : 1; });
+		assert.strictEqual(Papa.unparse(rows), 'a,1\nb,2\nc,3\n');
+	});
+
+	it('Deleted rows disappear, added rows use the file newline', function() {
+		var input = 'a\r\nb\r\nc\r\n';
+		var results = Papa.parse(input, { preserveRaw: true });
+		results.data.splice(1, 1);				// remove 'b'
+		results.data.splice(2, 0, ['x']);		// insert before the trailing empty row
+		assert.strictEqual(Papa.unparse(results), 'a\r\nc\r\nx\r\n');
+	});
+
+	it('Raw data does not leak into JSON or enumerations', function() {
+		var results = Papa.parse('a,b\n1,2\n', { preserveRaw: true });
+		assert.strictEqual(JSON.stringify(results.data), '[["a","b"],["1","2"],[""]]');
+		assert.deepEqual(Object.keys(results.data[0]), ['0', '1']);
+	});
+
+	it('Without preserveRaw, unparse output is unchanged from before', function() {
+		var results = Papa.parse('a,b\n1,2\n', { dynamicTyping: true });
+		assert.strictEqual(Papa.unparse(results), 'a,b\r\n1,2\r\n');
+	});
+});
+
+
 
 var CUSTOM_TESTS = [
 	{

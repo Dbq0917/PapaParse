@@ -13,6 +13,7 @@ Papa Parse is the fastest in-browser CSV (or delimited text) parser for JavaScri
 - Header row support
 - Pause, resume, abort
 - Can convert numbers and booleans to their types
+- Optional byte-identical round-trips: `preserveRaw` keeps the original text of every cell so `Papa.unparse()` reproduces the input file exactly, except for the cells you actually edited
 - One of the only parsers that correctly handles line-breaks and quotations
 
 Papa Parse has **no dependencies**.

@@ -452,7 +452,8 @@ var csv = Papa.unparse({
 	withCredentials: undefined,
 	transform: undefined,
 	delimitersToGuess: [',', '\t', '|', ';', <a href="#readonly">Papa.RECORD_SEP</a>, <a href="#readonly">Papa.UNIT_SEP</a>],
-	skipFirstNLines: 0
+	skipFirstNLines: 0,
+	preserveRaw: false
 }</code></pre>
 					</div>
 					<div class="clear"></div>
@@ -698,6 +699,14 @@ var csv = Papa.unparse({
 								</td>
 								<td>
 									To skip first N number of lines when converting a CSV file to JSON 
+								</td>
+							</tr>
+							<tr>
+								<td>
+									<code>preserveRaw</code>
+								</td>
+								<td>
+									Keeps the exact original text of every row (quoting, line endings, number formatting) alongside the parsed values, and exposes a <code>raw</code> property on the results. When the results are later passed to <code>Papa.unparse()</code> &mdash; directly as <code>Papa.unparse(results)</code> &mdash; every row and cell that was not modified is emitted byte-for-byte as it appeared in the input, so an untouched file round-trips identically. Cells that were changed (compared by identity against their parsed value) are serialized normally, as are rows added afterwards; deleted rows disappear. This works together with <code>dynamicTyping</code>: values like <code>00001</code>, <code>2.50</code> or <code>1e5</code> are still exposed as numbers to your code, but their original text is restored on export. Raw data is attached to row objects via a symbol and therefore does not survive being posted across a web worker boundary; parse on the main thread when using this option.
 								</td>
 							</tr>
 						</table>

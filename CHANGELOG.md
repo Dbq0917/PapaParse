@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Add the `preserveRaw` parse option: keeps the original text of every row so `Papa.unparse()` reproduces untouched files byte-for-byte (line endings, quoting, number formatting like `00001`, `2.50` and `1e5`, trailing newlines), while edited cells are re-serialized and `dynamicTyping` still exposes typed values
+
 ## 5.7.1
 
 ### Security Fixes
