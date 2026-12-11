@@ -251,6 +251,88 @@ describe('PapaParse', function() {
 		});
 	});
 
+	it('keeps ledger record numbers and ragged-row errors stable across chunk sizes', function() {
+		var ledgerCsv = [
+			'mch,ledger,amt,note',
+			'M1,L1,1.00,ok',
+			'M2,L2,2.00,"a,b"',
+			'M3,L3,3.00,"line1\nline2"',
+			'M4,L4,4.00,ok',
+			'M5,L5,5.00',
+			'M6,L6,6.00,extra,more',
+			'M7,L7,7.00,end'
+		].join('\n');
+		var sourceLines = ledgerCsv.split('\n');
+
+		assert.strictEqual(sourceLines[6], 'M5,L5,5.00');
+		assert.strictEqual(sourceLines[7], 'M6,L6,6.00,extra,more');
+
+		var baseline = Papa.parse(ledgerCsv, { header: true });
+		assert.strictEqual(baseline.data.length, 7);
+		assert.deepStrictEqual(
+			baseline.errors.map(function(error) { return [error.code, error.row + 1]; }),
+			[['TooFewFields', 5], ['TooManyFields', 6]]
+		);
+
+		[16, 32, 64, 128].forEach(function(chunkSize) {
+			var rows = [];
+			var errors = [];
+			Papa.parse(ledgerCsv, {
+				header: true,
+				chunkSize: chunkSize,
+				chunk: function(results) {
+					rows.push(...results.data);
+					errors.push(...results.errors);
+				}
+			});
+
+			assert.strictEqual(rows.length, 7, 'chunkSize ' + chunkSize + ' record count');
+			assert.deepStrictEqual(rows, baseline.data, 'chunkSize ' + chunkSize + ' rows');
+			assert.deepStrictEqual(
+				errors.map(function(error) { return [error.code, error.row + 1]; }),
+				[['TooFewFields', 5], ['TooManyFields', 6]],
+				'chunkSize ' + chunkSize + ' error numbers'
+			);
+		});
+	});
+
+	it('does not duplicate or renumber quote errors at chunk boundaries', function() {
+		var quoteBoundaryCsv = [
+			'x,y,z,t',
+			'5,3,2,4',
+			'10,3,1,"5',
+			'10,6,1,"5',
+			'15,3,4,"5',
+			'15,6,0,"5'
+		].join('\n');
+		var config = {
+			header: true,
+			delimiter: ',',
+			newline: '\n',
+			skipEmptyLines: 'greedy'
+		};
+		var baseline = Papa.parse(quoteBoundaryCsv, config);
+		var baselineErrors = baseline.errors.map(function(error) {
+			return [error.type, error.code, error.row, error.index];
+		});
+
+		[10, 16, 64, 128].forEach(function(chunkSize) {
+			var errors = [];
+			Papa.parse(quoteBoundaryCsv, Object.assign({}, config, {
+				chunkSize: chunkSize,
+				chunk: function(results) {
+					errors.push(...results.errors);
+				}
+			}));
+
+			assert.deepStrictEqual(
+				errors.map(function(error) { return [error.type, error.code, error.row, error.index]; }),
+				baselineErrors,
+				'chunkSize ' + chunkSize + ' quote errors'
+			);
+		});
+	});
+
 	it('handles errors in beforeFirstChunk', function(done) {
 		var expectedError = new Error('test');
 		Papa.parse(fs.createReadStream(__dirname + '/long-sample.csv', 'utf8'), {

@@ -986,6 +986,8 @@ License: MIT
 			errors: [],
 			meta: {}
 		};
+		var _rawRowOffset = 0;
+		var _parseBaseIndex = 0;
 
 		if (isFunction(_config.step))
 		{
@@ -1022,6 +1024,7 @@ License: MIT
 		 */
 		this.parse = function(input, baseIndex, ignoreLastRow)
 		{
+			_parseBaseIndex = baseIndex || 0;
 			var quoteChar = _config.quoteChar || '"';
 			if (!_config.newline)
 				_config.newline = this.guessLineEndings(input, quoteChar);
@@ -1142,6 +1145,22 @@ License: MIT
 
 		function processResults()
 		{
+			var rawRowCount = _results && Array.isArray(_results.data) ? _results.data.length : 0;
+
+			if (_results && _results.errors)
+			{
+				for (var errorIndex = 0; errorIndex < _results.errors.length; errorIndex++)
+				{
+					var parseError = _results.errors[errorIndex];
+					if (parseError.type === 'Quotes')
+					{
+						parseError.row = (parseError.row || 0) + _rawRowOffset;
+						if (typeof parseError.index === 'number')
+							parseError.index += _parseBaseIndex;
+					}
+				}
+			}
+
 			if (_results && _delimiterError)
 			{
 				addError('Delimiter', 'UndetectableDelimiter', 'Unable to auto-detect delimiting character; defaulted to \'' + Papa.DefaultDelimiter + '\'');
@@ -1158,7 +1177,9 @@ License: MIT
 			if (needsHeaderRow())
 				fillHeaderFields();
 
-			return applyHeaderAndDynamicTypingAndTransformation();
+			var processedResults = applyHeaderAndDynamicTypingAndTransformation();
+			_rawRowOffset += rawRowCount;
+			return processedResults;
 		}
 
 		function needsHeaderRow()
@@ -1659,7 +1680,17 @@ License: MIT
 			function finish(value)
 			{
 				if (ignoreLastRow)
+				{
+					var suspendedRowIndex = data.length;
+					var stableErrors = [];
+					for (var stableErrorIndex = 0; stableErrorIndex < errors.length; stableErrorIndex++)
+					{
+						if (errors[stableErrorIndex].row !== suspendedRowIndex)
+							stableErrors.push(errors[stableErrorIndex]);
+					}
+					errors = stableErrors;
 					return returnable();
+				}
 				if (typeof value === 'undefined')
 					value = input.substring(cursor);
 				row.push(value);
